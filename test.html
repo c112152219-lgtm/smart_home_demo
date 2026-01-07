@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <title>Zack 安全監控 (警報控制)</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.0.1/mqttws31.min.js"></script>
+    <style>
+        body { background: #121212; color: white; font-family: sans-serif; display: flex; justify-content: center; padding: 20px; }
+        .container { width: 950px; display: flex; gap: 20px; }
+        .dashboard { flex: 1; }
+        .log-panel { width: 400px; background: #1e1e1e; padding: 20px; border-radius: 20px; height: 750px; overflow-y: auto; }
+        .status-header { display: flex; gap: 15px; margin-bottom: 25px; }
+        .indicator { background: #252525; padding: 10px 20px; border-radius: 30px; display: flex; align-items: center; gap: 10px; border: 1px solid #333; }
+        .dot { width: 12px; height: 12px; border-radius: 50%; background: #ff4d4d; }
+        .online { background: #00ff88; box-shadow: 0 0 10px #00ff88; }
+        .card { background: #1e1e1e; padding: 20px; border-radius: 20px; margin-bottom: 20px; text-align: center; border: 1px solid #333; }
+        
+        .status-box { font-size: 36px; font-weight: bold; color: #00ff88; border: 3px solid #00ff88; padding: 25px; }
+        
+        /* 蜂鳴器警報區 */
+        .alarm-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+        .alarm-btn { padding: 20px; border-radius: 12px; border: none; font-size: 18px; font-weight: bold; cursor: pointer; color: white; transition: 0.2s; }
+        .alarm-on { background: #ff0000; box-shadow: 0 0 15px rgba(255, 0, 0, 0.4); animation: pulse 2s infinite; }
+        .alarm-off { background: #444; }
+        .alarm-btn:active { transform: scale(0.96); opacity: 0.8; }
+        
+        @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(255, 0, 0, 0.7); } 70% { box-shadow: 0 0 0 10px rgba(255, 0, 0, 0); } 100% { box-shadow: 0 0 0 0 rgba(255, 0, 0, 0); } }
+
+        input { background: #2a2a2a; border: 1px solid #444; color: white; padding: 12px; border-radius: 8px; width: 180px; text-align: center; font-size: 18px; }
+        .unlock-btn { padding: 15px 30px; border-radius: 10px; cursor: pointer; background: #fff; color: #000; font-weight: bold; border: none; margin-top: 10px; transition: 0.1s; font-size: 16px; }
+        
+        .log-item { padding: 12px; border-left: 5px solid #444; margin-bottom: 10px; background: #252525; border-radius: 0 10px 10px 0; font-size: 14px; }
+        .success { border-left-color: #00ff88; } .fail { border-left-color: #ff4d4d; } .bell { border-left-color: #4da6ff; } .alarm { border-left-color: #ff0000; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="dashboard">
+        <div class="status-header">
+            <div class="indicator"><div id="mqtt_dot" class="dot"></div> MQTT</div>
+            <div class="indicator"><div id="arduino_dot" class="dot"></div> ARDUINO</div>
+        </div>
+
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:20px;">
+            <div class="card">溫度<br><span id="temp_val" style="font-size:32px">--</span>°C</div>
+            <div class="card">濕度<br><span id="humi_val" style="font-size:32px">--</span>%</div>
+        </div>
+
+        <div class="card">氣體濃度<br><span id="gas_val" style="font-size:32px; color:orange">--</span> / 1023</div>
+        
+        <div class="card">
+            <div style="font-size: 20px; font-weight: bold; margin-bottom: 5px; color:#ff4d4d">🚨 遠端警報控制</div>
+            <div id="alarm_display_status" style="font-size:14px; color:#aaa; margin-bottom:10px">狀態：待機中</div>
+            <div class="alarm-controls">
+                <button class="alarm-btn alarm-on" onclick="controlAlarm('ON')">⚠️ 啟動警報</button>
+                <button class="alarm-btn alarm-off" onclick="controlAlarm('OFF')">🔕 關閉警報</button>
+            </div>
+        </div>
+
+        <div class="card status-box" id="status_box">LOCKED</div>
+
+        <div class="card">
+            <input type="password" id="pw" placeholder="管理密碼">
+            <br>
+            <button class="unlock-btn" onclick="remoteUnlock()">遠端解鎖門鎖</button>
+        </div>
+    </div>
+
+    <div class="log-panel">
+        <h3 style="margin:0 0 15px 0">系統紀錄</h3>
+        <div id="log_list"></div>
+    </div>
+</div>
+
+<script>
+    // 使用 HiveMQ
+    // 修改這一行：換回 EMQX, Port 8083
+const client = new Paho.MQTT.Client("broker.emqx.io", 8083, "zack_final_" + Math.random().toString(16).substr(2, 5));
+    let ardTimer;
+    
+    const options = {
+        onSuccess: onConnect,
+        onFailure: (err) => { addLog("❌ 連線失敗", "fail"); },
+        keepAliveInterval: 30
+    };
+
+    client.connect(options);
+
+    client.onConnectionLost = (res) => {
+        document.getElementById("mqtt_dot").classList.remove("online");
+        addLog("❌ 連線中斷", "fail");
+    };
+
+    client.onMessageArrived = (msg) => {
+        let p = msg.payloadString;
+        const sb = document.getElementById("status_box");
+        
+        document.getElementById("arduino_dot").classList.add("online");
+        clearTimeout(ardTimer);
+        ardTimer = setTimeout(() => document.getElementById("arduino_dot").classList.remove("online"), 15000);
+
+        if (p === "STATUS_UNLOCKED") {
+            sb.innerText = "UNLOCKED"; sb.style.color = "#ff4d4d"; sb.style.borderColor = "#ff4d4d";
+            addLog("🔑 門鎖開啟", "success");
+        } 
+        else if (p === "STATUS_LOCKED") {
+            sb.innerText = "LOCKED"; sb.style.color = "#00ff88"; sb.style.borderColor = "#00ff88";
+            addLog("🔒 門鎖上鎖", "success");
+        }
+        else if (p === "ALARM_STATUS_ON") {
+            document.getElementById("alarm_display_status").innerText = "狀態：警報鳴響中 🔊";
+            document.getElementById("alarm_display_status").style.color = "red";
+            addLog("🔊 警報已啟動！", "alarm");
+        }
+        else if (p === "ALARM_STATUS_OFF") {
+            document.getElementById("alarm_display_status").innerText = "狀態：靜音 🔇";
+            document.getElementById("alarm_display_status").style.color = "white";
+            addLog("🔇 警報已關閉", "success");
+        }
+        else if (p.startsWith("FAIL_PASS:")) {
+            addLog("⚠️ 密碼錯誤", "fail");
+        }
+        else if (p === "BELL_RING") {
+            addLog("🔔 有人按門鈴", "bell");
+        }
+        else if (p === "DANGER") {
+            addLog("🔥 偵測到危險！(瓦斯/火焰)", "alarm");
+        }
+        else if (p.includes("T:") && p.includes("VAL:")) {
+            try {
+                document.getElementById("temp_val").innerText = p.split("T:")[1].split("H:")[0];
+                document.getElementById("humi_val").innerText = p.split("H:")[1].split(" VAL:")[0];
+                document.getElementById("gas_val").innerText = p.split("VAL:")[1];
+            } catch(e){}
+        }
+    };
+
+    function onConnect() {
+        document.getElementById("mqtt_dot").classList.add("online");
+        client.subscribe("zack2025/status"); 
+        addLog("🟢 系統連線成功", "success"); 
+    }
+
+    function controlAlarm(action) {
+        if(action === 'ON') {
+            sendMqtt("ALARM_ON");
+            addLog("📤 發送：啟動警報...", "alarm");
+        } else {
+            sendMqtt("ALARM_OFF");
+            addLog("📤 發送：關閉警報...", "success");
+        }
+    }
+
+    function remoteUnlock() {
+        const pass = document.getElementById("pw").value;
+        if(pass) {
+            sendMqtt("REMOTE_UNLOCK:" + pass);
+            document.getElementById("pw").value = "";
+            addLog("📤 發送遠端開門...", "success");
+        } else {
+            alert("請輸入密碼");
+        }
+    }
+
+    function sendMqtt(payload) {
+        let message = new Paho.MQTT.Message(payload);
+        message.destinationName = "zack2025/control"; 
+        client.send(message);
+    }
+
+    function addLog(msg, type) {
+        const list = document.getElementById("log_list");
+        const div = document.createElement("div");
+        div.className = "log-item " + type;
+        div.innerHTML = `<small>${new Date().toLocaleTimeString()}</small><br>${msg}`;
+        list.insertBefore(div, list.firstChild);
+    }
+</script>
+</body>
+</html>
